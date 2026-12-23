@@ -130,6 +130,9 @@
 <div id="sos-alert-bar" onclick="dismissSosBar()">
     <i class="fas fa-exclamation-circle mr-2"></i>
     <span id="sos-alert-text">🚨 긴급 상황 발생!</span>
+    {% if is_admin %}
+    <button type="button" class="btn btn-sm btn-light ml-3 font-weight-bold" onclick="resolveSos(event)">확인 완료</button>
+    {% endif %}
     <span class="sos-close" onclick="dismissSosBar()">&times;</span>
 </div>
 <div id="teleport-safety-banner" style="display: none; background: #ffffff; border-left: 4px solid #e0a32e; border-radius: 0.5rem; box-shadow: 0 1px 2px rgba(16,24,40,.05); padding: 0.5rem 1.25rem; width: 950px; max-width: 80vw;">
@@ -456,6 +459,7 @@ function refreshWorkerList() {
                     u.status_type === 'danger' || u.status_type === 'emergency' || u.hr_level === 'danger' || u.hr_level === 'warn');
                 // SOS 배너 표시
                 const sosWorkers = data.users.filter(u => u.status_type === 'emergency');
+                sosEmails = sosWorkers.map(u => u.email);
                 if (sosWorkers.length > 0) {
                     const names = sosWorkers.map(u=>displayName(u.name)).join(', ');
                     document.getElementById('sos-alert-text').textContent = `🚨 긴급 상황 발생! — ${names} (작업자를 즉시 확인하세요!)`;
@@ -508,10 +512,17 @@ function refreshWorkerList() {
                         hrBadge = `<div class="mt-1"><span class="badge badge-pill ${hrCls}"><i class="fas ${hrIcon} mr-1"></i>${u.hr_label} ${u.hr_bpm}bpm</span></div>`;
                     }
 
+                    // 최근 온습도 (안전모 센서)
+                    let envBadge = '';
+                    if (u.env_temp != null) {
+                        const envCls = u.heat_alert ? 'badge-soft-danger' : 'badge-soft-muted';
+                        envBadge = `<div class="mt-1"><span class="badge badge-pill ${envCls}"><i class="fas fa-temperature-high mr-1"></i>${u.env_temp.toFixed(1)}°C · ${u.env_humid.toFixed(0)}%</span></div>`;
+                    }
+
                     html += `<tr>
                         <td class="font-weight-bold text-gray-800">${displayName(u.name)}</td>
                         <td class="text-muted">${u.phone}</td>
-                        <td>${badge}${hrBadge}</td>
+                        <td>${badge}${hrBadge}${envBadge}</td>
                         <td>
                             <button class="icon-btn-bell" onclick="showLogs('${u.email}', '${displayName(u.name)}')">
                                 <i class="fas fa-bell"></i>
@@ -709,6 +720,17 @@ function showLogs(email, name) {
             .catch(err => {
                 logList.innerHTML = '<div class="text-center text-danger py-4 small">데이터를 불러오는데 실패했습니다.</div>';
             });
+    }
+
+    // [긴급 확인] 관리자가 확인을 마치면 배너에 표시된 작업자의 긴급 상태를 해제
+    let sosEmails = [];
+    async function resolveSos(event) {
+        event.stopPropagation();
+        if (!confirm('작업자의 안전을 확인했습니까? 긴급 상태를 해제합니다.')) return;
+        await Promise.all(sosEmails.map(email => fetch('/api/emergency/resolve', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email})
+        })));
+        refreshWorkerList();
     }
 
     // 긴급 배너 닫기

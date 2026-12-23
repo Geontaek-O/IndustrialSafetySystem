@@ -223,5 +223,5 @@ temp_videos/
 profiles/
 known_faces/
 
-# 14 실행 가이드에서 만드는 실행 폴더
-/run/
+# start.py 가 만드는 공용 데이터 폴더
+/data/

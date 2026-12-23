@@ -42,8 +42,9 @@ def heart(client, bpm, status):
                        json={"email": WORKER, "bpm": bpm, "avg_bpm": bpm, "status": status})
 
 
-def violation(client, name="홍길동", vtype="안전모 미착용"):
-    return client.post("/api/violation", json={"name": name, "type": vtype, "image_url": "/evidence/x.jpg"})
+def violation(client, name="홍길동", vtype="안전모 미착용", track_id=None):
+    return client.post("/api/violation", json={
+        "name": name, "type": vtype, "image_url": "/evidence/x.jpg", "track_id": track_id})
 
 
 def status_of(db):
@@ -191,15 +192,15 @@ def test_tc17_expired_alert_not_delivered(client, db, main):
 
 
 def test_tc18_void_unknown_after_identified(client, db):
+    """이름이 확정된 사람(추적 3번)의 미식별 기록만 지우고 다른 미식별자(4번)는 남긴다."""
     join(client)
-    violation(client, name="unknown")
+    violation(client, name="unknown", track_id=3)
+    violation(client, name="unknown", track_id=4)
     violation(client)
-    db("INSERT INTO violations (name, violation_type, image_url, detected_at) "
-       "VALUES ('미식별자', '안전모 미착용', 'old', DATE_SUB(NOW(), INTERVAL 10 MINUTE))")
-    r = client.post("/api/void_violation", json={"logged_at_unix": time.time(), "replaced_by": "홍길동"})
+    r = client.post("/api/void_violation", json={"track_id": 3, "replaced_by": "홍길동"})
     assert r.json()["voided"] == 1
-    left = [r["image_url"] for r in db("SELECT image_url FROM violations WHERE name = '미식별자'")]
-    assert left == ["old"]
+    assert len(db("SELECT id FROM violations WHERE name = '미식별자'")) == 1
+    assert client.post("/api/void_violation", json={"track_id": 3}).json()["voided"] == 0
 
 
 # ── 조회와 화면 (FR-5, NFR-3) ───────────────────────────────
@@ -207,6 +208,7 @@ def test_tc19_logout_hides_and_login_restores_marker(client, db):
     join(client)
     app_login(client)
     move(client, OUTSIDE)
+    client.get("/guest_login")
     names = lambda: [r["name"] for r in client.get("/api/get_recent_logs").json()["logs"]]
     assert names() == ["홍길동"]
     client.post("/api/logout", json={"email": WORKER})
@@ -219,6 +221,7 @@ def test_tc20_status_list_shows_heart_state(client, db):
     join(client)
     app_login(client)
     heart(client, 130, "TOO_HIGH")
+    client.get("/guest_login")
     user = client.get("/api/worker_status_list").json()["users"][0]
     assert user["status"] == "출근중"
     assert user["hr_bpm"] == 130 and user["hr_level"] == "danger"
@@ -241,17 +244,108 @@ def test_tc22_pages_require_login_and_render(client, db, path):
     assert client.get(path).status_code == 200
 
 
-# ── 알려진 결함: 고치면 통과로 바뀌며 표시가 드러난다 ───────
-@pytest.mark.xfail(strict=True, reason="위치 갱신이 긴급 상태를 덮어씀 (개선 계획 B-01)")
-def test_tc23_emergency_survives_location_update(client, db):
+# ── 긴급 상태 유지 (FR-4.6) ─────────────────────────────────
+def test_tc23_emergency_kept_until_admin_resolves(client, db):
     join(client)
     impact(client)
     move(client, OUTSIDE)
+    app_login(client)
+    client.post("/api/logout", json={"email": WORKER})
     assert status_of(db) == "긴급"
+    resolve = lambda: client.post("/api/emergency/resolve", json={"email": WORKER}).status_code
+    assert resolve() == 401
+    client.get("/guest_login")
+    assert resolve() == 403
+    client.cookies.clear()
+    as_admin(client, db)
+    assert resolve() == 200
+    assert status_of(db) == "출근 중"
+    assert resolve() == 404
 
 
-@pytest.mark.xfail(strict=True, reason="온습도 저장 API 미구현 (개선 계획 B-02)")
-def test_tc24_iot_data_saved(client):
-    r = client.post("/api/send_iot_data",
-                    json={"email": WORKER, "temperature": 36.0, "humidity": 70.0, "heat_alert": True})
-    assert r.status_code == 200
+# ── 온습도 (FR-2.7) ─────────────────────────────────────────
+def env(client, temp, humid, alert):
+    return client.post("/api/send_iot_data", json={
+        "email": WORKER, "temperature": temp, "humidity": humid, "heat_alert": alert})
+
+
+def test_tc24_iot_data_saved_and_shown(client, db):
+    join(client)
+    app_login(client)
+    for args in [(28.0, 50.0, False), (36.0, 70.0, True), (36.5, 71.0, True)]:
+        assert env(client, *args).status_code == 200
+    assert len(db("SELECT id FROM raw_logs WHERE sensor_type = 'TEMPERATURE'")) == 3
+    assert [r["violation_type"] for r in db("SELECT violation_type FROM violations")] == ["열사병 위험 (36.0°C · 70%)"]
+    client.get("/guest_login")
+    user = client.get("/api/worker_status_list").json()["users"][0]
+    assert (user["env_temp"], user["env_humid"], user["heat_alert"]) == (36.5, 71.0, True)
+
+
+def test_tc25_iot_data_requires_values(client, db):
+    join(client)
+    assert client.post("/api/send_iot_data", json={"email": WORKER}).status_code == 400
+    assert not db("SELECT id FROM raw_logs")
+
+
+# ── 앱의 구역 해석 (FR-3.5) ─────────────────────────────────
+def test_tc26_response_tells_current_danger_zone(client, db):
+    """알림은 바뀔 때만 오지만, 머무는 동안에도 어느 위험구역인지 알 수 있어야 한다."""
+    join(client)
+    as_admin(client, db)
+    save_zones(client, ("DANGER", "위험구역 #1", SQUARE))
+    replies = [move(client, p) for p in (OUTSIDE, INSIDE, INSIDE, OUTSIDE)]
+    assert [r["danger_zone"] for r in replies] == [None, "위험구역 #1", "위험구역 #1", None]
+
+
+# ── 비밀번호와 조회 권한 ────────────────────────────────────
+def test_tc27_password_stored_as_hash(client, db):
+    join(client)
+    join(client, "worker2@test.com", "김철수")
+    a, b = [r["password"] for r in db("SELECT password FROM users")]
+    assert a.startswith("pbkdf2_sha256$") and "pw-1234" not in a
+    assert a != b   # 같은 비밀번호라도 솔트가 달라 값이 다르다
+
+
+def test_tc28_plain_password_upgraded_on_login(client, db):
+    join(client)
+    db("UPDATE users SET password = 'old-plain' WHERE email = %s", WORKER)
+    assert app_login(client, password="wrong").status_code == 401
+    assert app_login(client, password="old-plain").status_code == 200
+    assert db("SELECT password FROM users")[0]["password"].startswith("pbkdf2_sha256$")
+    assert app_login(client, password="old-plain").status_code == 200
+
+
+def test_tc29_only_admin_resets_password(client, db):
+    join(client)
+    reset = lambda: client.post("/api/admin/reset_password", json={"email": WORKER})
+    assert reset().status_code == 401
+    client.get("/guest_login")
+    assert reset().status_code == 403
+    client.cookies.clear()
+    as_admin(client, db)
+    temporary = reset().json()["temporary_password"]
+    assert app_login(client).status_code == 401
+    assert app_login(client, password=temporary).status_code == 200
+
+
+@pytest.mark.parametrize("path", [
+    "worker_status_list", "get_recent_logs", "get_violations", "emergency_events",
+    "email_name_map", f"worker_logs/{WORKER}", f"worker_detail/{WORKER}"])
+def test_tc30_personal_data_requires_session(client, path):
+    assert client.get(f"/api/{path}").status_code == 401
+    client.get("/guest_login")
+    assert client.get(f"/api/{path}").status_code == 200
+
+
+def test_tc31_phone_masked_for_visitors(client, db):
+    join(client)
+    db("UPDATE users SET phone = '010-1234-5678' WHERE email = %s", WORKER)
+    phone = lambda: next(u["phone"] for u in client.get("/api/worker_status_list").json()["users"]
+                         if u["email"] == WORKER)
+    client.get("/guest_login")
+    assert phone() == "010-****-5678"
+    for page in ("/tables", "/index", "/daily_report"):
+        assert "010-1234-5678" not in client.get(page).text
+    client.cookies.clear()
+    as_admin(client, db)
+    assert phone() == "010-1234-5678"

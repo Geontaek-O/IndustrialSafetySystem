@@ -1,0 +1,10 @@
+# 영상 분석 서버 (GPU가 없으면 onnxruntime-gpu 대신 onnxruntime 설치)
+ultralytics
+insightface
+onnxruntime-gpu
+opencv-python
+scipy
+numpy
+pillow
+fastapi
+uvicorn[standard]
