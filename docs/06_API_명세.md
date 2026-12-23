@@ -1,6 +1,6 @@
-# 03. API 명세
+# 06. API 명세
 
-[← README로 돌아가기](../README.md)
+[← 문서 목록](README.md)
 
 `server-web/main.py`와 `object-detection/realtime (1).py`의 코드를 기준으로 정리했습니다.
 
