@@ -54,7 +54,7 @@
 | `status` | 앱의 분류 기준 |
 |---|---|
 | `TOO_LOW` | 50 bpm 미만 |
-| `NORMAL` | 50~100 bpm |
+| `NORMAL` | 50\~100 bpm |
 | `HIGH` | 100 초과 120 이하 |
 | `TOO_HIGH` | 120 bpm 초과 |
 
