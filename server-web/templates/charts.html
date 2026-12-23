@@ -209,6 +209,11 @@ function applyFilter(filterType) {
     // 위반 유형별 관련 법령/안전수칙 반환 함수
     /* [관련 법규 텍스트] 위반 유형(심박/구역/열사병/화재/연기/흡연/안전모/조끼)별 관련 법령 반환 */
 function getLegalText(vType, isMap, isExit, isHr) {
+        // 긴급 요청 (충격 감지 문구에 '안전모'가 들어 있어 다른 조건보다 먼저 확인)
+        if (vType.includes('충격') || vType.includes('구조 요청')) {
+            return "「산업안전보건법」 제51조에 따라 산업재해가 발생할 급박한 위험이 있을 때에는 <strong>즉시 작업을 중지시키고 근로자를 대피</strong>시켜야 합니다. 작업자의 상태를 먼저 확인하십시오.";
+        }
+
         // 1. 심박수 관련 법규
         if (isHr) {
             if (vType.includes('위험') || vType.includes('빈맥') || vType.includes('서맥')) {
@@ -352,7 +357,9 @@ function renderTable() {
             const _skipImgRender = isSos;
             
             // 이미지 또는 아이콘 박스 렌더링
-            if (!_skipImgRender && isHr) {
+            if (_skipImgRender) {
+                // 긴급 요청은 위에서 만든 아이콘을 그대로 사용
+            } else if (isHr) {
                 if (vType.includes('위험') || vType.includes('빈맥') || vType.includes('서맥')) {
                     typeBadge = 'badge-danger';
                     imgHtml = `<div class="d-flex flex-column justify-content-center align-items-center rounded-lg bg-white border shadow-sm text-danger mx-auto" style="width: 160px; height: 110px;"><i class="fas fa-heartbeat fa-2x mb-2"></i><span class="font-weight-bold small">심박 이상 감지</span></div>`;

@@ -73,7 +73,8 @@ def client(_app, main, conn):
             cur.execute(f"DELETE FROM {t}")
     main._cached_zones = []
     for state in (main._user_zone_states, main._user_heart_rates,
-                  main._user_hr_last_logged, main._pending_helmet_alerts):
+                  main._user_hr_last_logged, main._pending_helmet_alerts,
+                  main._user_env, main._unknown_violation_ids):
         state.clear()
     _app.cookies.clear()
     return _app

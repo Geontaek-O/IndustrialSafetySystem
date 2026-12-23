@@ -214,6 +214,7 @@ class MainActivity : AppCompatActivity() {
 
         initUI()
         initHeartRate()
+        startAlertPolling()   // 3초 주기 영상 위반 알림 조회
         initDemoButton()
 
         // TTS 초기화 코드 추가
@@ -417,8 +418,11 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (response.isSuccessful) {
                     val body = response.body()
-                    // 위치 응답에 포함된 구역 정보를 기반으로 알림 상태 갱신
-                    runOnUiThread { handleZoneAlert(body?.zone_alert) }
+                    // 위치 응답에 포함된 구역 정보와 영상 위반 알림 처리
+                    runOnUiThread {
+                        handleDangerZone(body?.danger_zone)
+                        body?.helmet_alert?.let { handleHelmetAlert(it) }
+                    }
                     Log.d("Location", "위치 전송 성공")
                 } else {
                     Log.w("Location", "위치 전송 실패: ${response.code()}")
@@ -435,28 +439,26 @@ class MainActivity : AppCompatActivity() {
     private var currentZoneName: String? = null
     private var zoneAlertJob: kotlinx.coroutines.Job? = null
 
-    private fun handleZoneAlert(alert: ZoneAlert?) {
-        // 위험구역(danger)이 아닐 경우 알림을 울리지 않도록 null 처리하여 안전구역으로 간주
-        val targetAlert = if (alert?.zone_type == "danger") alert else null
-
-        when {
-            // 케이스 1: 위험구역 신규 진입 또는 다른 위험구역으로 변경
-            targetAlert != null && targetAlert.zone_name != currentZoneName -> {
-                Log.d("Zone", "위험구역 진입/변경: $currentZoneName → ${targetAlert.zone_name}")
-                currentZoneName = targetAlert.zone_name
-                onZoneEntered(targetAlert)
-            }
-            // 케이스 2: 같은 위험구역 유지 — 코루틴 이미 작동 중
-            targetAlert != null && targetAlert.zone_name == currentZoneName -> { }
-            // 케이스 3: 위험구역 완전 이탈
-            targetAlert == null && currentZoneName != null -> {
-                Log.d("Zone", "위험구역 이탈: $currentZoneName")
-                onZoneExited()
-            }
+    /**
+     * 서버가 알려 주는 "지금 있는 위험구역"으로 진입과 이탈을 판단.
+     * zone_alert 는 바뀌는 순간에만 오므로 빈 값을 이탈로 해석하면 머무는 동안 경고가 멈춘다.
+     */
+    private fun handleDangerZone(zoneName: String?) {
+        if (zoneName == currentZoneName) return
+        Log.d("Zone", "위험구역 변경: $currentZoneName → $zoneName")
+        if (zoneName != null) {
+            currentZoneName = zoneName
+            onZoneEntered(zoneName)
+        } else {
+            onZoneExited()
         }
     }
 
-    private fun onZoneEntered(alert: ZoneAlert) {
+    private fun onZoneEntered(zoneName: String) {
+        val alert = ZoneAlert(
+            zone_name = zoneName, zone_type = "danger", action = "enter",
+            message = "위험구역 '$zoneName'에 진입했습니다. 즉시 안전 조치를 취하세요!"
+        )
         tvCurrentZone.text = alert.zone_name
 
         // 위험구역 최초 진입 경고 다이얼로그 고정 노출
@@ -509,6 +511,55 @@ class MainActivity : AppCompatActivity() {
             )
             vibrator.vibrate(pattern)
         }
+    }
+
+    /* ================================================================
+     * 영상 위반 알림 (안전모 미착용, 쓰러짐 등)
+     * ================================================================ */
+    private val HELMET_NOTIFICATION_ID = 9002
+    private val ALERT_POLL_INTERVAL_MS = 3000L
+
+    /** 모니터링 중 3초마다 대기 알림을 조회. 서버가 한 번만 전달하므로 중복 경고 없음 */
+    private fun startAlertPolling() {
+        lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(ALERT_POLL_INTERVAL_MS)
+                if (!isMonitoring) continue
+                val email = getSharedPreferences("user_prefs", MODE_PRIVATE).getString("user_email", "") ?: ""
+                if (email.isEmpty()) continue
+                try {
+                    api.pollAlerts(email).body()?.helmet_alert?.let { handleHelmetAlert(it) }
+                } catch (e: Exception) {
+                    Log.w("Alert", "알림 조회 오류: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /** 화면, 진동, 음성으로 경고. 구역 경고 음성이 끊기지 않도록 뒤에 이어서 재생 */
+    private fun handleHelmetAlert(alert: HelmetAlert) {
+        Log.d("Alert", "영상 위반 알림: ${alert.type} (${alert.count}건)")
+        Toast.makeText(this, alert.message, Toast.LENGTH_LONG).show()
+        vibrateForZone()
+        if (isTtsReady) {
+            tts?.speak("${alert.type} 감지. 즉시 확인하시기 바랍니다.", TextToSpeech.QUEUE_ADD, null, "HelmetAlertTTS")
+        }
+
+        val channelId = "violation_alert_channel"
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(channelId, "영상 위반 경고", NotificationManager.IMPORTANCE_HIGH)
+        )
+        manager.notify(
+            HELMET_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, channelId)
+                .setContentTitle(alert.type)
+                .setContentText(alert.message)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+        )
     }
 
     // 구역 알림 갱신 및 중복 생성 방지용 고정 ID

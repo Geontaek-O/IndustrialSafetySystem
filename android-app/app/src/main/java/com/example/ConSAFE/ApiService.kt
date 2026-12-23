@@ -46,7 +46,9 @@ data class SendLocationRequest(
 data class SendLocationResponse(
     val success:    Boolean,
     val message:    String,
-    val zone_alert: ZoneAlert? = null   // null인 경우 정상 구역, 값이 존재하면 즉각적인 위험구역 경고 처리 필요
+    val zone_alert: ZoneAlert? = null,     // 위험구역에 들어오거나 나가는 순간에만 값이 있음
+    val danger_zone: String? = null,       // 지금 있는 위험구역 이름. 머무는 동안에도 값이 유지됨
+    val helmet_alert: HelmetAlert? = null  // 영상 분석이 감지한 본인의 위반. 서버가 한 번만 전달
 )
 
 /**
@@ -55,7 +57,18 @@ data class SendLocationResponse(
 data class ZoneAlert(
     val zone_name: String,   // 감지된 구역 명칭
     val zone_type: String,   // 구역 분류
+    val action:    String? = null,   // "enter": 진입 / "exit": 이탈
     val message:   String    // 사용자에게 노출할 알림 메시지
+)
+
+/**
+ * 영상 분석이 감지한 위반 알림 (안전모 미착용, 쓰러짐 등)
+ */
+data class HelmetAlert(
+    val type:      String,         // 위반 종류
+    val message:   String,         // 사용자에게 노출할 알림 메시지
+    val image_url: String? = null, // 서버에 저장된 증거 사진 경로
+    val count:     Int = 1         // 대기 중이던 알림 수
 )
 
 /**
@@ -127,6 +140,14 @@ interface ApiService {
     @POST("api/send_location")
     suspend fun sendLocation(
         @Body location: SendLocationRequest
+    ): Response<SendLocationResponse>
+
+    /**
+     * 대기 중인 영상 위반 알림만 조회. 위치 전송(5~30초)을 기다리지 않고 빠르게 받기 위해 사용
+     */
+    @GET("api/poll_alerts")
+    suspend fun pollAlerts(
+        @Query("email") email: String
     ): Response<SendLocationResponse>
 
     /**

@@ -2,7 +2,7 @@
 
 [← 문서 목록](README.md)
 
-`server-web/main.py`와 `object-detection/realtime (1).py`의 코드를 기준으로 정리했습니다.
+`server-web/main.py`와 `object-detection/realtime.py`의 코드를 기준으로 정리했습니다.
 
 ## 웹·API 서버 (`:8080`)
 
@@ -18,8 +18,7 @@
 | POST | `/api/send_heart_rate` | 심박 상태 전송 |
 | POST | `/api/emergency_sos` | 충격·음성 긴급 상황 |
 | POST | `/api/stt_alert` | 음성 구조 요청 (WAV 파일) |
-
-앱 코드에는 `/api/send_iot_data`(온습도 전송)도 있지만 서버에 아직 구현되지 않았습니다.
+| POST | `/api/send_iot_data` | 온습도 전송 |
 
 #### `POST /api/send_location`
 
@@ -39,11 +38,16 @@
     "action": "enter",
     "message": "⚠️ 위험구역 '위험구역 #1'에 진입했습니다. 즉시 안전 조치를 취하세요!"
   },
+  "danger_zone": "위험구역 #1",
   "helmet_alert": null
 }
 ```
 
-`zone_alert`는 들어오거나(`enter`) 나갈 때(`exit`)만 값이 있고 머무는 동안에는 `null`입니다. `helmet_alert`에는 최근 120초 안의 영상 위반 알림 중 가장 최근 한 건과 건수(`count`)가 담기며, 한 번 전달하면 비워집니다.
+| 필드 | 뜻 |
+|---|---|
+| `zone_alert` | 들어오거나(`enter`) 나갈 때(`exit`)만 값이 있음 |
+| `danger_zone` | 지금 있는 위험구역의 이름. 머무는 동안 계속 유지되고 밖이면 `null` |
+| `helmet_alert` | 최근 120초 안의 영상 위반 알림 중 가장 최근 한 건과 건수(`count`). 한 번 전달하면 비워짐 |
 
 #### `POST /api/send_heart_rate`
 
@@ -76,18 +80,28 @@
 { "success": true, "is_sos": true, "message": "살려주세요" }
 ```
 
+#### `POST /api/send_iot_data`
+
+```json
+{ "email": "worker1@test.com", "temperature": 36.0, "humidity": 70.0, "heat_alert": true }
+```
+
+값을 저장하고 대시보드에 표시합니다. `heat_alert`가 참으로 바뀔 때만 경고 이력에 남깁니다.
+
 ### 영상 분석 서버가 쓰는 API
 
 | 메서드 | 경로 | 역할 |
 |---|---|---|
 | POST | `/api/violation` | 사건 저장, 식별된 작업자면 대기 알림 추가 |
-| POST | `/api/void_violation` | 나중에 이름이 확정된 미식별 기록 정리 |
+| POST | `/api/void_violation` | 나중에 이름이 확정된 미식별 기록 정리. 추적 번호(`track_id`)가 같은 기록만 삭제 |
 
 ```json
 { "name": "홍길동", "type": "안전모 미착용", "image_url": "/evidence/...", "track_id": 3 }
 ```
 
 ### 관제 화면이 쓰는 API
+
+개인정보가 담긴 조회는 웹에 접속한 상태(방문자 포함)에서만 응답하며, 관리자가 아니면 전화번호 가운데를 가립니다.
 
 | 메서드 | 경로 | 역할 |
 |---|---|---|
@@ -103,7 +117,9 @@
 | POST | `/api/construction_zone` | 공사구역 상세 저장 (관리자만) |
 | GET | `/api/construction_zone/{zone_name}` | 공사구역 상세 조회 |
 | GET | `/api/construction_zones` | 공사구역 전체 조회 |
-| POST | `/api/update_worker_status` | 작업자 상태 직접 변경 |
+| POST | `/api/update_worker_status` | 작업자 상태 변경 (긴급 상태는 바꾸지 않음) |
+| POST | `/api/emergency/resolve` | 긴급 상황 확인 완료 (관리자만) |
+| POST | `/api/admin/reset_password` | 임시 비밀번호 발급 (관리자만) |
 | GET | `/api/email_name_map` | 이메일과 이름 대응표 |
 | GET | `/api/weather` | 현재 날씨 (60초 캐시) |
 | POST | `/api/data` | 외부 장치의 위치·센서값 수신 |

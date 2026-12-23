@@ -46,6 +46,8 @@
 ║   GET  /video_feed      → MJPEG 스트림 프록시                         ║
 ╚══════════════════════════════════════════════════════════════════════╝
 """
+import hashlib
+import hmac
 import random
 import secrets
 import uvicorn
@@ -98,7 +100,7 @@ from datetime import datetime, date
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import FastAPI, Request, Form, File, UploadFile
+from fastapi import Depends, FastAPI, Form, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
@@ -112,7 +114,8 @@ import Register
 # =============================================
 #  설정 변수 (경로, 상수, API 키 등)
 # =============================================
-FACE_DB_DIR  = "face_db"   # 한 사람당 face_db/{name}.json 파일 1개
+# 얼굴 특징과 증거 사진은 영상 분석 서버와 함께 쓰므로 start.py 가 같은 경로를 환경변수로 넘겨줌
+FACE_DB_DIR  = os.environ.get("FACE_DB_DIR", "face_db")   # 한 사람당 {name}.json 파일 1개
 MAX_FACES = 30
 
 # 접속 정보와 키는 코드에 적지 않고 환경변수에서 읽음 (.env.example 참고)
@@ -138,7 +141,7 @@ SESSION_SECRET_KEY = os.environ.get("SESSION_SECRET_KEY") or secrets.token_hex(3
 REALTIME_SERVER_URL = "http://127.0.0.1:8000"
 
 # ★ Realtime의 위반 증거 이미지 폴더 (realtime.py와 동일 경로)
-EVIDENCE_DIR = "evidence"
+EVIDENCE_DIR = os.environ.get("EVIDENCE_DIR", "evidence")
 
 # ★ AI 처리를 위한 스레드풀 및 세마포어
 # _ai_executor  : 얼굴 임베딩 추출(CPU/GPU 연산)을 별도 스레드에서 실행
@@ -234,6 +237,69 @@ HR_STATUS_MAP = {
     "TOO_HIGH": {"label": "심박 위험·빈맥", "level": "danger", "kor": "빈맥"},
     "TOO_LOW":  {"label": "심박 위험·서맥", "level": "danger", "kor": "서맥"},
 }
+
+# 작업자별 최근 온습도 { email: {"temp":float, "humid":float, "alert":bool} }
+_user_env: dict = {}
+_user_env_lock = threading.Lock()
+
+# 미식별자 위반의 추적 번호 → violations.id 목록. 이름이 확정되면 해당 기록만 지우는 데 사용
+_unknown_violation_ids: dict = {}     # { track_id: [(violation_id, ts), ...] }
+_unknown_violation_lock = threading.Lock()
+UNKNOWN_VIOLATION_TTL = 600.0
+
+
+# =============================================
+#  비밀번호 해시와 조회 권한
+# =============================================
+_PBKDF2_ROUNDS = 600_000
+
+def hash_password(password: str) -> str:
+    """비밀번호를 솔트와 함께 해시. 형식: pbkdf2_sha256$반복수$솔트$해시"""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt}${digest.hex()}"
+
+def verify_password(password: str, stored: str) -> bool:
+    """입력한 비밀번호가 저장된 값과 같은지 확인. 해시 도입 전 계정은 원문과 비교."""
+    if not password or not stored:
+        return False
+    if not stored.startswith("pbkdf2_sha256$"):
+        return hmac.compare_digest(password.encode(), stored.encode())
+    _, rounds, salt, expected = stored.split("$")
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds))
+    return hmac.compare_digest(digest.hex(), expected)
+
+async def authenticate(email: str, password: str):
+    """이메일과 비밀번호를 확인하고 계정을 반환. 원문으로 저장된 계정은 로그인할 때 해시로 바꿈."""
+    if not email or not password:
+        return None
+    user = await database.fetch_one("SELECT * FROM users WHERE email = :e", {"e": email})
+    # 해시 계산이 다른 요청을 막지 않도록 별도 스레드에서 실행
+    if not user or not await asyncio.to_thread(verify_password, password, user["password"]):
+        return None
+    if not user["password"].startswith("pbkdf2_sha256$"):
+        hashed = await asyncio.to_thread(hash_password, password)
+        await database.execute("UPDATE users SET password = :p WHERE email = :e", {"p": hashed, "e": email})
+    return user
+
+def require_session(request: Request):
+    """개인정보가 담긴 조회 API는 웹에 접속한 사람(방문자 포함)만 사용할 수 있음."""
+    if "user_name" not in request.session:
+        raise HTTPException(status_code=401, detail="로그인 필요")
+
+def require_admin(request: Request):
+    """관리자만 사용할 수 있는 API."""
+    require_session(request)
+    if not request.session.get("is_admin"):
+        raise HTTPException(status_code=403, detail="관리자만 사용할 수 있습니다.")
+
+def mask_phone(phone, request: Request) -> str:
+    """관리자가 아니면 전화번호 가운데를 가림."""
+    phone = phone or ""
+    if request.session.get("is_admin") or len(phone) < 8:
+        return phone
+    return f"{phone[:3]}-****-{phone[-4:]}"
+
 
 # 1. 앱 초기 설정
 app = FastAPI()
@@ -861,13 +927,47 @@ async def update_worker_status(request: Request):
                 content={"success": False, "error": "email/status 필수"}
             )
 
+        # 긴급 상태는 관리자가 확인할 때까지 유지
         await database.execute(
-            "UPDATE users SET status = :s WHERE email = :e",
+            "UPDATE users SET status = :s WHERE email = :e AND (status IS NULL OR status != '긴급')",
             {"s": status_text, "e": email}
         )
         return {"success": True}
+
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+# [긴급 상황 확인] 관리자가 확인을 마친 작업자의 긴급 상태를 해제
+@app.post("/api/emergency/resolve", dependencies=[Depends(require_admin)])
+async def resolve_emergency(request: Request):
+    email = (await request.json()).get("email")
+    changed = await database.fetch_one(
+        "SELECT name FROM users WHERE email = :e AND status = '긴급'", {"e": email})
+    if not changed:
+        return JSONResponse(status_code=404, content={"success": False, "message": "긴급 상태인 작업자가 아닙니다."})
+    await database.execute("UPDATE users SET status = '출근 중' WHERE email = :e", {"e": email})
+    print(f"✅ 긴급 상황 확인: {changed['name']} (확인자 {request.session.get('user_email')})")
+    return {"success": True}
+
+
+# [비밀번호 초기화] 관리자가 임시 비밀번호를 발급. 화면에 한 번만 보여 주고 해시만 저장
+@app.post("/api/admin/reset_password", dependencies=[Depends(require_admin)])
+async def admin_reset_password(request: Request):
+    email = (await request.json()).get("email")
+    if not await database.fetch_one("SELECT id FROM users WHERE email = :e", {"e": email}):
+        return JSONResponse(status_code=404, content={"success": False, "message": "등록되지 않은 작업자입니다."})
+    temporary = secrets.token_urlsafe(9)
+    hashed = await asyncio.to_thread(hash_password, temporary)
+    await database.execute("UPDATE users SET password = :p WHERE email = :e", {"p": hashed, "e": email})
+    return {"success": True, "temporary_password": temporary}
+
+
+# 메모리에 저장된 최근 온습도를 worker_status_list 응답용 필드로 변환
+def _env_fields_for(email: str) -> dict:
+    with _user_env_lock:
+        env = _user_env.get(email) or {}
+    return {"env_temp": env.get("temp"), "env_humid": env.get("humid"), "heat_alert": env.get("alert", False)}
 
 
 # ❤️ 메모리에 저장된 현재 심박 상태를 worker_status_list 응답용 필드로 변환
@@ -888,8 +988,8 @@ def _hr_fields_for(email: str, status_type: str) -> dict:
 
 
 # [작업자 현황 목록] 전체 작업자 출근여부·현재구역·심박상태 종합 반환 (index.html 사이드바 갱신용)
-@app.get("/api/worker_status_list")
-async def get_worker_status():
+@app.get("/api/worker_status_list", dependencies=[Depends(require_session)])
+async def get_worker_status(request: Request):
     try:
         users = await database.fetch_all("SELECT name, phone, email, status FROM users")
         today_attendees = await get_today_attendee_emails()
@@ -926,7 +1026,7 @@ async def get_worker_status():
                 result.append({
                     "email":        email,
                     "name":         u["name"],
-                    "phone":        u["phone"],
+                    "phone":        mask_phone(u["phone"], request),
                     "status_type":  "never_logged_in",
                     "status":       "미출근",
                     "current_zone": "",
@@ -938,7 +1038,7 @@ async def get_worker_status():
                 result.append({
                     "email":        email,
                     "name":         u["name"],
-                    "phone":        u["phone"],
+                    "phone":        mask_phone(u["phone"], request),
                     "status_type":  "logged_out",
                     "status":       "로그아웃",
                     "current_zone": "",
@@ -951,7 +1051,7 @@ async def get_worker_status():
                 result.append({
                     "email":        email,
                     "name":         u["name"],
-                    "phone":        u["phone"],
+                    "phone":        mask_phone(u["phone"], request),
                     "status_type":  "emergency",
                     "status":       "긴급",
                     "current_zone": "",
@@ -984,11 +1084,12 @@ async def get_worker_status():
             result.append({
                 "email":        email,
                 "name":         u["name"],
-                "phone":        u["phone"],
+                "phone":        mask_phone(u["phone"], request),
                 "status_type":  status_type,
                 "status":       status_text,
                 "current_zone": current_zone,
-                **_hr_fields_for(email, status_type)
+                **_hr_fields_for(email, status_type),
+                **_env_fields_for(email)
             })
 
         return {"users": result}
@@ -1035,7 +1136,7 @@ def point_in_polygon(lat: float, lon: float, polygon: list) -> bool:
 #  🔔 [신규] 특정 작업자 실시간 로그/이벤트 조회 API
 # =============================================
 # [작업자 이벤트 로그] 특정 작업자의 당일 위반기록 + 구역 변화 로그 최신 10건 (index.html 상세 모달용)
-@app.get("/api/worker_logs/{email}")
+@app.get("/api/worker_logs/{email}", dependencies=[Depends(require_session)])
 async def get_worker_logs(email: str):
     try:
         # 1. 당일 위반 기록 조회
@@ -1155,7 +1256,7 @@ async def api_login(request: Request):
             )
             if u:
                 await database.execute(
-                    "UPDATE users SET status = '출근 중' WHERE email = :e AND status != '출근 중'",
+                    "UPDATE users SET status = '출근 중' WHERE email = :e AND status NOT IN ('출근 중', '긴급')",
                     {"e": email}
                 )
                 await database.execute(
@@ -1171,15 +1272,12 @@ async def api_login(request: Request):
 
         # ── 일반 로그인 (이메일 + 비밀번호) ──
         password = data.get("password")
-        u = await database.fetch_one(
-            "SELECT * FROM users WHERE email = :e AND password = :p",
-            {"e": email, "p": password}
-        )
+        u = await authenticate(email, password)
         if u:
             # ✅ 이미 출근 중이면 불필요하게 UPDATE 쿼리를 날리지 않음
             await database.execute(
                 "UPDATE users SET status = '출근 중' "
-                "WHERE email = :e AND (status IS NULL OR status != '출근 중')",
+                "WHERE email = :e AND (status IS NULL OR status NOT IN ('출근 중', '긴급'))",
                 {"e": email}
             )
             await database.execute(
@@ -1228,7 +1326,7 @@ async def api_logout(request: Request):
 
         # 1. 상태를 '미출근'으로 변경 → 지도 폴링에서 status 필터로 자동 숨김 처리됨
         await database.execute(
-            "UPDATE users SET status = '미출근' WHERE email = :e",
+            "UPDATE users SET status = '미출근' WHERE email = :e AND (status IS NULL OR status != '긴급')",
             {"e": email}
         )
 
@@ -1240,6 +1338,8 @@ async def api_logout(request: Request):
         with _user_hr_lock:
             _user_heart_rates.pop(email, None)
             _user_hr_last_logged.pop(email, None)
+        with _user_env_lock:
+            _user_env.pop(email, None)
 
         print(f"📱 앱 로그아웃: {email}")
         return {"success": True, "message": "로그아웃 처리 완료"}
@@ -1432,8 +1532,9 @@ async def api_send_location(request: Request):
             new_status = "안전"
 
         try:
+            # 긴급 상태는 위치가 갱신돼도 유지하고 관리자가 확인하면 해제 (/api/emergency/resolve)
             await database.execute(
-                "UPDATE users SET status = :s WHERE email = :e",
+                "UPDATE users SET status = :s WHERE email = :e AND (status IS NULL OR status != '긴급')",
                 {"s": new_status, "e": email}
             )
         except Exception:
@@ -1464,6 +1565,7 @@ async def api_send_location(request: Request):
             "success":      True,
             "message":      "위치 저장 완료",
             "zone_alert":   zone_alert,    # ✅ 진입/퇴장 순간에만 dict, 그 외엔 None
+            "danger_zone":  curr_name if curr_is_danger else None,  # 지금 있는 위험구역 (앱의 체류 판단용)
             "helmet_alert": helmet_alert,  # ★ 안전모 미착용 알림 (없으면 None)
         }
 
@@ -1550,6 +1652,48 @@ async def api_send_heart_rate(request: Request):
         return JSONResponse(status_code=500, content={
             "success": False, "message": f"서버 에러: {str(e)}", "zone_alert": None
         })
+
+# =============================================
+#  온습도 수신 API (앱 ApiService.sendIoTData 대응)
+#  - 값은 raw_logs 에 저장하고 최근 값은 메모리에 두어 대시보드에 표시
+#  - 온열 위험은 정상 → 위험으로 바뀔 때만 violations 에 기록
+# =============================================
+@app.post("/api/send_iot_data")
+async def api_send_iot_data(request: Request):
+    try:
+        data = await request.json()
+        email = data.get("email")
+        try:
+            temp, humid = float(data["temperature"]), float(data["humidity"])
+        except (KeyError, TypeError, ValueError):
+            temp = None
+        if not email or temp is None:
+            return JSONResponse(status_code=400, content={
+                "success": False, "message": "email, temperature, humidity 필수", "zone_alert": None})
+        alert = bool(data.get("heat_alert"))
+
+        for sensor, value in (("TEMPERATURE", temp), ("HUMIDITY", humid)):
+            await database.execute(
+                "INSERT INTO raw_logs (user_id, sensor_type, data_value) VALUES (:u, :t, :v)",
+                {"u": email, "t": sensor, "v": value})
+
+        with _user_env_lock:
+            was_alert = _user_env.get(email, {}).get("alert", False)
+            _user_env[email] = {"temp": temp, "humid": humid, "alert": alert}
+
+        if alert and not was_alert:
+            user = await database.fetch_one("SELECT name FROM users WHERE email = :e", {"e": email})
+            if user:
+                await database.execute(
+                    """INSERT INTO violations (name, violation_type, image_url, detected_at)
+                       VALUES (:n, :t, 'iot_alert', NOW())""",
+                    {"n": user["name"], "t": f"열사병 위험 ({temp:.1f}°C · {humid:.0f}%)"})
+        return {"success": True, "message": "온습도 수신 완료", "zone_alert": None}
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(status_code=500, content={
+            "success": False, "message": f"서버 에러: {str(e)}", "zone_alert": None})
+
 
 # =============================================
 #  🚨 [신규] 긴급 상황 통합 API
@@ -1692,7 +1836,7 @@ async def api_stt_alert(
 
 
 # [긴급 이벤트 목록] 오늘 발생한 낙하충격·음성SOS 이벤트 최근 50건 조회 (charts.html 긴급 현황용)
-@app.get("/api/emergency_events")
+@app.get("/api/emergency_events", dependencies=[Depends(require_session)])
 async def api_emergency_events():
     try:
         rows = await database.fetch_all(
@@ -1747,7 +1891,7 @@ async def api_receive_violation(request: Request):
             except Exception:
                 pass
 
-        await database.execute(
+        violation_id = await database.execute(
             """INSERT INTO violations (name, violation_type, image_url, detected_at)
                VALUES (:name, :type, :url, NOW())""",
             {
@@ -1756,6 +1900,19 @@ async def api_receive_violation(request: Request):
                 "url": image_url
             }
         )
+
+        # 미식별자는 추적 번호를 기억해 두었다가 이름이 확정되면 그 기록만 정리
+        track_id = data.get("track_id")
+        if track_id is not None and str(name).startswith("미식별자"):
+            now_ts = time.time()
+            with _unknown_violation_lock:
+                for tid in list(_unknown_violation_ids):
+                    kept = [x for x in _unknown_violation_ids[tid] if now_ts - x[1] < UNKNOWN_VIOLATION_TTL]
+                    if kept:
+                        _unknown_violation_ids[tid] = kept
+                    else:
+                        _unknown_violation_ids.pop(tid)
+                _unknown_violation_ids.setdefault(track_id, []).append((violation_id, now_ts))
         print(f"⚠️ 위반 수신: {name} - {vtype}")
 
         # ═══════════════════════════════════════════════════════════
@@ -1824,8 +1981,8 @@ async def api_receive_violation(request: Request):
 #   - realtime.py 가 미식별자로 잘못 로그한 위반을 차후 진짜 식별 후 호출
 #   - 같은 트랙이 처음에는 "미식별자#3" 으로 등록됐다가 잠시 후 "최승혁" 으로 확정되는 경우
 #     → 미식별자#3 위반은 voiding 처리 (DB 에서 삭제)
-#   - logged_at_unix 시각 전후 NOTIFY_COOLDOWN(30s) 내에 등록된 미식별자 위반만 대상
-#   - 안전을 위해 'name LIKE 미식별자%' 이고 'violation_type = 안전모 미착용' 인 것만 삭제
+#   - 같은 추적 번호(track_id)로 저장한 기록만 대상
+#   - 안전을 위해 'name LIKE 미식별자%' 인 것만 삭제
 #   - 앱 알림 로그(image_url = 'app_notified')는 대상에서 제외 (이미 알림 보냈으므로)
 # ═══════════════════════════════════════════════════════════════════
 # [위반 정정] 미식별자로 잘못 기록된 위반을 실제 이름 확정 후 DB에서 삭제 (realtime.py → main.py 정정 요청)
@@ -1834,57 +1991,29 @@ async def api_void_violation(request: Request):
     """
     미식별자 위반 정정 API.
 
-    realtime.py가 처음에 '미식별자'로 기록했다가
-    나중에 실제 이름을 확정하면 이 API로 잘못된 기록 삭제 요청.
-    ±60초 시간 윈도우 내의 '안전모 미착용' 미식별자 기록만 삭제 대상.
-    app_notified 기록은 삭제 제외 (이미 앱에 알림 보냈으므로).
+    분석 서버가 처음에 '미식별자'로 보낸 사람의 이름을 나중에 확정하면 호출한다.
+    같은 추적 번호(track_id)로 저장한 기록만 지우므로 다른 미식별자의 기록은 남는다.
     """
     try:
         data = await request.json()
-        logged_at_unix = float(data.get("logged_at_unix") or 0.0)
-        replaced_by = (data.get("replaced_by") or "").strip()
+        track_id = data.get("track_id")
+        if track_id is None:
+            return JSONResponse(status_code=400, content={"success": False, "message": "track_id 누락"})
 
-        if logged_at_unix <= 0:
-            return {"success": False, "message": "logged_at_unix 누락"}
-
-        # 시간 윈도우 ±60초 (realtime.py 의 NOTIFY_COOLDOWN=30s 보다 약간 넓게)
-        from datetime import datetime, timedelta
-        center = datetime.fromtimestamp(logged_at_unix)
-        t_start = center - timedelta(seconds=60)
-        t_end   = center + timedelta(seconds=60)
-
-        # 1) 안전모 미착용 + 미식별자% + 이미지 첨부된 것 (원본 위반) 만 삭제
-        rows = await database.fetch_all(
-            """SELECT id, name, violation_type, image_url, detected_at
-                 FROM violations
-                WHERE name LIKE '미식별자%'
-                  AND violation_type = '안전모 미착용'
-                  AND (image_url IS NULL OR image_url <> 'app_notified')
-                  AND detected_at BETWEEN :ts AND :te
-                ORDER BY detected_at DESC""",
-            {"ts": t_start, "te": t_end}
-        )
-        if not rows:
-            return {"success": True, "voided": 0, "message": "대상 없음"}
-
-        ids_to_delete = [r["id"] for r in rows]
-        # IN 절로 일괄 삭제 (databases 라이브러리 호환을 위해 직접 SQL 구성)
-        placeholders = ", ".join([f":id{i}" for i in range(len(ids_to_delete))])
-        params = {f"id{i}": v for i, v in enumerate(ids_to_delete)}
-        await database.execute(
-            f"DELETE FROM violations WHERE id IN ({placeholders})",
-            params
-        )
-        print(f"  🧹 void_violation: {len(ids_to_delete)}건 삭제 "
-              f"(replaced_by={replaced_by}, window={t_start}~{t_end})", flush=True)
-        return {"success": True, "voided": len(ids_to_delete), "ids": ids_to_delete}
+        with _unknown_violation_lock:
+            ids = [vid for vid, _ in _unknown_violation_ids.pop(track_id, [])]
+        for vid in ids:
+            await database.execute(
+                "DELETE FROM violations WHERE id = :id AND name LIKE '미식별자%'", {"id": vid})
+        print(f"  🧹 void_violation: track#{track_id} {len(ids)}건 → {data.get('replaced_by')}", flush=True)
+        return {"success": True, "voided": len(ids)}
     except Exception as e:
         print(f"  ⚠️ /api/void_violation 실패: {e}", flush=True)
         return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
 
 # [위반 목록 조회] 오늘 발생한 위반 전체 최대 300건 조회 (charts.html / live.html 폴링용)
-@app.get("/api/get_violations")
+@app.get("/api/get_violations", dependencies=[Depends(require_session)])
 async def api_get_violations():
     try:
         query = "SELECT * FROM violations WHERE DATE(detected_at) = CURDATE() ORDER BY detected_at DESC LIMIT 300"
@@ -1949,8 +2078,8 @@ async def receive_api(request: Request):
         return JSONResponse(status_code=500, content={"result": "error", "message": str(e)})
 
 # [지도 - GPS 로그] 최근 5분 이내 GPS 로그 조회 (map.html 작업자 마커 갱신용, 미출근 제외)
-@app.get("/api/get_recent_logs")
-async def get_recent_logs():
+@app.get("/api/get_recent_logs", dependencies=[Depends(require_session)])
+async def get_recent_logs(request: Request):
     """
     지도(map.html)에서 주기적으로 폴링하는 작업자 위치 로그.
     최근 5분 이내 GPS 기록만 반환 (미출근 상태 제외).
@@ -2023,7 +2152,8 @@ async def get_recent_logs():
         def _serialize(r):
             d = dict(r)
             d["reg_date"] = r['reg_date'].strftime('%Y-%m-%d %H:%M:%S') if r['reg_date'] else ""
-            bd = d.get("birthdate")
+            d["phone"] = mask_phone(d.get("phone"), request)
+            bd = d.get("birthdate") if request.session.get("is_admin") else None
             if bd:
                 d["birthdate"] = bd.strftime("%Y-%m-%d") if hasattr(bd, "strftime") else str(bd)
             else:
@@ -2035,7 +2165,7 @@ async def get_recent_logs():
         return {"logs": [], "error": str(e)}
 
 # [작업자 상세] 가입일 + 당월 출근 날짜 목록 반환 (index.html 작업자 카드 출근 캘린더용)
-@app.get("/api/worker_detail/{email}")
+@app.get("/api/worker_detail/{email}", dependencies=[Depends(require_session)])
 async def api_worker_detail(email: str):
     try:
         user = await database.fetch_one(
@@ -2087,10 +2217,7 @@ async def login(request: Request):
         email = f.get("email")
         password = f.get("password")
 
-        u = await database.fetch_one(
-            "SELECT * FROM users WHERE email = :e AND password = :p",
-            {"e": email, "p": password}
-        )
+        u = await authenticate(email, password)
 
         if u:
             request.session['user_name'] = u['name']
@@ -2105,7 +2232,9 @@ async def login(request: Request):
                     request.session['is_admin'] = False
             
             today = date.today()
-            await database.execute("UPDATE users SET status = '출근 중' WHERE email = :e", {"e": u['email']})
+            await database.execute(
+                "UPDATE users SET status = '출근 중' WHERE email = :e AND (status IS NULL OR status != '긴급')",
+                {"e": u['email']})
             await database.execute(
                 "INSERT IGNORE INTO attendance (email, access_date) VALUES (:e, :d)",
                 {"e": u['email'], "d": today}
@@ -2156,6 +2285,7 @@ async def index(request: Request):
 
     for r in rows:
         u = dict(r)
+        u['phone'] = mask_phone(u.get('phone'), request)
         email     = u['email']
         db_status = u.get("status") or ""
 
@@ -2213,7 +2343,8 @@ async def index(request: Request):
             "off_duty": off, 
             "today_law": random.choice(safety_laws),
             "weather": weather_info,
-            "users": users_list
+            "users": users_list,
+            "is_admin": bool(request.session.get("is_admin", False)),
         }
     )
 
@@ -2256,7 +2387,7 @@ async def register(
                 VALUES (:n, :e, :p, :ph, :b, :g, '미출근', :fs)
             """
             await database.execute(query, {
-                "n": name, "e": email, "p": password, 
+                "n": name, "e": email, "p": await asyncio.to_thread(hash_password, password),
                 "ph": phone, "b": birthdate, "g": gender,
                 "fs": "pending" if video else "none"
             })
@@ -2299,25 +2430,10 @@ async def register(
     
     return templates.TemplateResponse(request=request, name="register.html", context={"error": None})
 
-# [비밀번호 찾기] 이메일 존재 확인 후 비밀번호 재설정 페이지로 이동
-@app.api_route("/forgot_password", methods=["GET", "POST"])
+# [비밀번호 찾기] 본인 확인 수단이 없으므로 직접 바꾸지 않고 관리자에게 초기화를 요청하도록 안내
+@app.get("/forgot_password")
 async def forgot_password(request: Request):
-    error = None
-    if request.method == "POST":
-        e = (await request.form()).get("email")
-        if await database.fetch_one("SELECT * FROM users WHERE email = :e", {"e": e}): 
-            return RedirectResponse(url=f"/reset_password/{e}", status_code=302)
-        error = "등록되지 않은 이메일입니다."
-    return templates.TemplateResponse(request=request, name="forgot_password.html", context={"error": error})
-
-# [비밀번호 재설정] GET: 새 비밀번호 입력 폼 / POST: 비밀번호 변경 후 /login 이동
-@app.api_route("/reset_password/{email}", methods=["GET", "POST"])
-async def reset_password(request: Request, email: str):
-    if request.method == "POST":
-        pw = (await request.form()).get("new_password")
-        await database.execute("UPDATE users SET password = :p WHERE email = :e", {"p": pw, "e": email})
-        return RedirectResponse(url="/login", status_code=302)
-    return templates.TemplateResponse(request=request, name="reset_password.html", context={"email": email})
+    return templates.TemplateResponse(request=request, name="forgot_password.html", context={})
 
 # [지도 페이지] 실시간 작업자 위치 + 안전구역 표시 지도 (관리자 여부에 따라 구역 편집 기능 활성화)
 @app.get("/map", name="map")
@@ -2341,9 +2457,10 @@ async def tables(request: Request):
     today_attendees = await get_today_attendee_emails()
     rows = await database.fetch_all("SELECT * FROM users")
     users = [dict(r) for r in rows]
-    curr_year = 2026
+    curr_year = date.today().year
     
     for u in users:
+        u['phone'] = mask_phone(u.get('phone'), request)
         b = str(u.get('birthdate', ''))
         if b and len(b) >= 4:
             try: u['age'] = curr_year - int(b[:4]) + 1
@@ -2360,6 +2477,9 @@ async def tables(request: Request):
             if db_status == "미출근":
                 u['status_type'] = "logged_out"
                 u['status'] = "로그아웃"
+            elif db_status == "긴급":
+                u['status_type'] = "emergency"
+                u['status'] = "긴급"
             elif "위험" in db_status:
                 u['status_type'] = "danger"
                 u['status'] = "위험구역"
@@ -2376,7 +2496,9 @@ async def tables(request: Request):
                 u['status_type'] = "online"
                 u['status'] = "출근중"
 
-    return templates.TemplateResponse(request=request, name="tables.html", context={"users": users, "user_name": request.session['user_name']})
+    return templates.TemplateResponse(request=request, name="tables.html", context={
+        "users": users, "user_name": request.session['user_name'],
+        "is_admin": bool(request.session.get("is_admin", False))})
 
 # [통계 차트] 위반 유형별·시간대별 통계, 심박 이상·긴급 이벤트 현황 차트 페이지
 @app.get("/charts", name="charts")
@@ -2428,6 +2550,7 @@ async def daily_report(request: Request):
         
         for u in all_users:
             user_dict = dict(u)
+            user_dict['phone'] = mask_phone(user_dict.get('phone'), request)
             if user_dict['email'] in today_attendee_emails:
                 attendees.append(user_dict)
             else:
@@ -2604,7 +2727,7 @@ async def get_violations():
 
 
 # [이메일→이름 매핑] 전체 사용자의 이메일:이름 딕셔너리 반환 (index.html / live.html 이름 표시 변환용)
-@app.get("/api/email_name_map")
+@app.get("/api/email_name_map", dependencies=[Depends(require_session)])
 async def api_email_name_map():
     """★ [신규] index.html / live.html이 이메일→이름 변환에 사용하는 매핑."""
     try:
@@ -2713,7 +2836,7 @@ async def update_mypage(request: Request):
         
         if password:
             update_query += ", password = :pw "
-            params["pw"] = password
+            params["pw"] = await asyncio.to_thread(hash_password, password)
             
         update_query += " WHERE email = :e"
         

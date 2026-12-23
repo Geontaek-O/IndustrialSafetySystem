@@ -1,0 +1,14 @@
+# 웹·API 서버
+fastapi
+uvicorn[standard]
+jinja2
+itsdangerous
+python-multipart
+httpx
+SpeechRecognition
+databases
+aiomysql
+cryptography      # MySQL 8 기본 인증(caching_sha2_password)
+python-dotenv
+opencv-python
+numpy

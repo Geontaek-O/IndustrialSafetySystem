@@ -7,10 +7,18 @@ import subprocess
 from pathlib import Path
 
 # ===== 설정 =====
+ROOT = Path(__file__).resolve().parent
 SCRIPTS = [
-    {"name": "REAL", "file": "realtime.py", "color": "\033[35m"},
-    {"name": "MAIN", "file": "main.py",     "color": "\033[36m"},
+    {"name": "REAL", "file": ROOT / "object-detection" / "realtime.py", "color": "\033[35m"},
+    {"name": "MAIN", "file": ROOT / "server-web" / "main.py",           "color": "\033[36m"},
 ]
+
+# 두 서버가 함께 쓰는 폴더. 실행 위치가 달라도 같은 얼굴 특징과 증거 사진을 보도록 절대 경로로 넘김
+DATA_DIR = Path(os.environ.get("SAFETY_DATA_DIR", ROOT / "data"))
+SHARED_ENV = {
+    "FACE_DB_DIR":  str(DATA_DIR / "face_db"),
+    "EVIDENCE_DIR": str(DATA_DIR / "evidence"),
+}
 RESET_COLOR = "\033[0m"
 
 # 환경변수로 동작 제어
@@ -39,7 +47,7 @@ def stream_output(name: str, color: str, proc: subprocess.Popen):
 def spawn(spec: dict) -> subprocess.Popen:
     name, file, color = spec["name"], spec["file"], spec["color"]
 
-    if not Path(file).exists():
+    if not file.exists():
         print(f"{color}[{name}]{RESET_COLOR} ❌ 파일 없음: {file}", flush=True)
         return None
 
@@ -49,11 +57,16 @@ def spawn(spec: dict) -> subprocess.Popen:
     # 윈도우 cp949 환경에서 이모지 출력 시 UnicodeEncodeError 방지
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    env.update(SHARED_ENV)
+    # main.py 가 얼굴 등록 모듈(object-detection/Register.py)을 불러올 수 있게 함
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(ROOT / "object-detection"), env.get("PYTHONPATH", "")]))
 
     # -u: unbuffered (실시간 로그용)
     # sys.executable: 현재 파이썬 그대로 사용 → venv 상속됨
     proc = subprocess.Popen(
-        [sys.executable, "-u", file],
+        [sys.executable, "-u", str(file)],
+        cwd=file.parent,   # 모델, 화면 파일은 각 폴더 기준 경로로 찾음
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=1,

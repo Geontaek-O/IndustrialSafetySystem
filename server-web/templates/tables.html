@@ -50,6 +50,8 @@
                                     <span class="badge badge-secondary p-2"><i class="fas fa-user-clock"></i> 미출근</span>
                                 {% elif user.status_type == 'logged_out' %}
                                     <span class="badge badge-secondary p-2"><i class="fas fa-sign-out-alt"></i> 로그아웃</span>
+                                {% elif user.status_type == 'emergency' %}
+                                    <span class="badge badge-danger p-2"><i class="fas fa-radiation-alt"></i> 긴급</span>
                                 {% elif user.status_type == 'danger' %}
                                     <span class="badge badge-danger p-2"><i class="fas fa-exclamation-triangle"></i> 위험구역</span>
                                 {% elif user.status_type == 'safe' %}
@@ -132,6 +134,9 @@
                 </div>
             </div>
             <div class="modal-footer bg-light" style="border-bottom-left-radius: 1rem; border-bottom-right-radius: 1rem;">
+                {% if is_admin %}
+                <button type="button" class="btn btn-outline-danger mr-auto" onclick="resetPassword()">비밀번호 초기화</button>
+                {% endif %}
                 <button type="button" class="btn btn-secondary px-4" data-dismiss="modal">닫기</button>
             </div>
         </div>
@@ -143,6 +148,17 @@
 <script src="{{ url_for('static', path='js/demo/datatables-demo.js') }}"></script>
 
 <script>
+    /* [비밀번호 초기화] 임시 비밀번호를 발급해 한 번만 보여 줌 (관리자 전용) */
+    async function resetPassword() {
+        const email = document.getElementById('modalEmail').innerText;
+        if (!confirm(`${email} 계정의 비밀번호를 초기화할까요?`)) return;
+        const res = await fetch('/api/admin/reset_password', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email})
+        });
+        const data = await res.json();
+        alert(data.success ? `임시 비밀번호: ${data.temporary_password}\n작업자에게 전달한 뒤 내 정보에서 바꾸도록 안내하세요.` : data.message);
+    }
+
     /* [작업자 상세 조회] GET /api/worker_detail/{email} → 가입일 + 당월 출근 캘린더 렌더링 */
 function showWorkerDetail(name, email, phone, gender) {
         // 1. 기본 정보 먼저 표시
@@ -162,7 +178,7 @@ function showWorkerDetail(name, email, phone, gender) {
                 const calendarArea = document.querySelector("#workerDetailModal .d-flex.flex-wrap");
                 calendarArea.innerHTML = ""; // 기존 임시 데이터 삭제
 
-                for (let i = 1; i <= 30; i++) {
+                for (let i = 1; i <= data.days_in_month; i++) {
                     const dayStr = i.toString().padStart(2, '0');
                     const isAttended = data.attendance_days.includes(dayStr); // 접속 기록에 있는 날인지 확인
                     
