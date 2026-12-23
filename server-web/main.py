@@ -47,6 +47,7 @@
 ╚══════════════════════════════════════════════════════════════════════╝
 """
 import random
+import secrets
 import uvicorn
 import os
 import pickle
@@ -114,8 +115,22 @@ import Register
 FACE_DB_DIR  = "face_db"   # 한 사람당 face_db/{name}.json 파일 1개
 MAX_FACES = 30
 
-# 🌟 OpenWeather API 키
-OPENWEATHER_API_KEY = "REMOVED_KEY"
+# 접속 정보와 키는 코드에 적지 않고 환경변수에서 읽음 (.env.example 참고)
+# 같은 폴더에 .env 파일이 있으면 자동으로 불러옴
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:
+    print("⚠️ python-dotenv 미설치 — .env 파일을 읽지 않고 시스템 환경변수만 사용")
+
+# 🌟 OpenWeather API 키 (없으면 날씨만 표시되지 않음)
+OPENWEATHER_API_KEY = os.environ.get("OPENWEATHER_API_KEY", "")
+
+# Kakao Maps JavaScript 키 (없으면 지도만 표시되지 않음)
+KAKAO_MAP_KEY = os.environ.get("KAKAO_MAP_KEY", "")
+
+# 로그인 세션 서명 키 (없으면 실행할 때마다 새로 만들어 재시작 시 로그인이 풀림)
+SESSION_SECRET_KEY = os.environ.get("SESSION_SECRET_KEY") or secrets.token_hex(32)
 
 # ★ Realtime 서버 (start.py가 별도 프로세스로 실행됨)
 # realtime.py 는 port 8000 에서 동작 (main.py 는 8080) — 절대 같은 포트 쓰면 안 됨
@@ -335,7 +350,7 @@ app.add_middleware(SelectiveGZipMiddleware, minimum_size=500)
 # 세션 미들웨어
 app.add_middleware(
     SessionMiddleware, 
-    secret_key="REMOVED_KEY",
+    secret_key=SESSION_SECRET_KEY,
     same_site="lax", 
     https_only=False,
     max_age=3600
@@ -354,7 +369,9 @@ UPLOAD_DIR = "temp_videos"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # 2. 데이터베이스 설정 (MySQL)
-DATABASE_URL = "mysql+aiomysql://USER:PASSWORD@localhost/uhs_db"
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL 이 없습니다. .env.example 을 .env 로 복사하고 DB 접속 정보를 입력하세요.")
 database = Database(DATABASE_URL)
 
 # [데이터] 안전 법령 리스트
@@ -440,6 +457,9 @@ async def get_weather(city="Suwon"):
     # live2.html 그래프가 5초마다 호출하므로, 서버가 매번 외부 API를 찌르지 않도록
     # 최근 60초 이내면 기존에 저장된(캐시된) 온도를 즉시 반환하여 API 차단을 막습니다.
     if current_time - _last_weather_time < 60 and _cached_weather["temp"] != "-":
+        return _cached_weather
+
+    if not OPENWEATHER_API_KEY:
         return _cached_weather
 
     url = f"http://api.openweathermap.org/data/2.5/weather?q={city}&appid={OPENWEATHER_API_KEY}&units=metric&lang=kr"
@@ -2309,6 +2329,7 @@ async def map_page(request: Request):
         context={
             "user_name": request.session.get('user_name', ''),
             "is_admin": bool(request.session.get('is_admin', False)), 
+            "kakao_map_key": KAKAO_MAP_KEY,
         }
     )
 
