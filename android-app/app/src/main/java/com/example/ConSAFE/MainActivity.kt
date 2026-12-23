@@ -214,6 +214,7 @@ class MainActivity : AppCompatActivity() {
 
         initUI()
         initHeartRate()
+        startAlertPolling()   // 3초 주기 영상 위반 알림 조회
         initDemoButton()
 
         // TTS 초기화 코드 추가
@@ -774,7 +775,6 @@ class MainActivity : AppCompatActivity() {
         if (heartRateManager.isAvailable()) {
             checkAndReadHeartRate()
             startHeartRatePolling() // 1분 주기 자동 수집
-            startAlertPolling()     // 3초 주기 영상 위반 알림 조회
         } else {
             tvHeartRate.text = "Health Connect 미설치"
             tvHrAlert.text   = "Play 스토어 설치 요망"
