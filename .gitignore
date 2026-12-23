@@ -213,3 +213,15 @@ poetry.toml
 pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/android,python
+
+### 개인정보 · 실행 중 생성 파일 ###
+# 얼굴 특징, 증거 사진, 프로필 사진, 업로드 영상은 저장소에 올리지 않음
+face_db/
+face_db.json
+evidence/
+temp_videos/
+profiles/
+known_faces/
+
+# 08 실행 가이드에서 만드는 실행 폴더
+/run/
